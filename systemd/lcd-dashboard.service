@@ -1,0 +1,11 @@
+[Unit]
+Description=CPU/GPU mini dashboard on the Corsair Nautilus LCD (via OpenLinkHub)
+
+[Service]
+ExecStart=%h/.local/bin/lcd-dashboard --interval 1
+Restart=on-failure
+RestartSec=5
+Nice=10
+
+[Install]
+WantedBy=default.target

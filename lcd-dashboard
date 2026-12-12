@@ -1,0 +1,337 @@
+#!/usr/bin/env python3
+"""Mini dashboard (CPU/GPU usage and temperature, RAM, VRAM, GPU power) for
+the Corsair Nautilus RS LCD cap, pushed through the OpenLinkHub API.
+
+Left side = CPU + RAM, right side = GPU + VRAM.
+  lcd-dashboard                  run the loop (updates the LCD)
+  lcd-dashboard --preview f.png  render one frame to a file, LCD untouched
+"""
+import argparse
+import glob
+import io
+import json
+import math
+import subprocess
+import sys
+import time
+import urllib.request
+import uuid
+
+import psutil
+from PIL import Image, ImageDraw, ImageFont
+
+API = "http://127.0.0.1:27003"  # OpenLinkHub, overridable with --api
+IMAGE_NAME = "dashboard"        # letters/numbers only (OpenLinkHub rule)
+MODE_IMAGE = 10                 # OpenLinkHub "Image / GIF" LCD mode
+
+SIZE = 480                      # LCD resolution
+SS = 2                          # supersampling factor for smooth arcs
+
+
+def find_font(pattern):
+    """Resolve a fontconfig pattern to a file (falls back to any mono font)."""
+    for p in (pattern, "monospace:bold" if "bold" in pattern else "monospace"):
+        try:
+            path = subprocess.run(["fc-match", "-f", "%{file}", p],
+                                  capture_output=True, text=True).stdout.strip()
+        except OSError:
+            break
+        if path:
+            return path
+    sys.exit("lcd-dashboard: no font found (install fontconfig and a monospace font)")
+
+
+FONT_BOLD = find_font("JetBrains Mono:bold")
+FONT_MED = find_font("JetBrains Mono:medium")
+
+BG = (10, 12, 18)
+TRACK = (32, 36, 50)
+DIVIDER = (44, 50, 66)
+TEXT = (236, 239, 246)
+DIM = (125, 133, 150)
+CPU = (54, 214, 255)
+GPU = (255, 92, 60)
+WARN = (255, 190, 60)
+HOT = (255, 72, 72)
+
+
+# ---------------------------------------------------------------- sensors
+
+def read(path):
+    with open(path) as f:
+        return f.read().strip()
+
+
+def hwmon_by_name(name):
+    for h in glob.glob("/sys/class/hwmon/hwmon*"):
+        try:
+            if read(f"{h}/name") == name:
+                return h
+        except OSError:
+            pass
+    return None
+
+
+def find_dgpu():
+    """amdgpu device with the most VRAM (skips the iGPU)."""
+    best, best_total = None, 0
+    for card in glob.glob("/sys/class/drm/card[0-9]*"):
+        dev = f"{card}/device"
+        try:
+            total = int(read(f"{dev}/mem_info_vram_total"))
+        except (OSError, ValueError):
+            continue
+        if total > best_total:
+            best, best_total = dev, total
+    return best
+
+
+class Sensors:
+    def __init__(self):
+        # AMD: k10temp/zenpower Tctl, Intel: coretemp package temperature
+        cpu = next(filter(None, map(hwmon_by_name, ("k10temp", "zenpower", "coretemp"))), None)
+        self.cpu_temp_path = f"{cpu}/temp1_input" if cpu else None
+        self.gpu = find_dgpu()
+        temps = glob.glob(f"{self.gpu}/hwmon/hwmon*/temp1_input") if self.gpu else []
+        self.gpu_temp_path = temps[0] if temps else None              # edge
+        power = []
+        if self.gpu:                                                  # PPT, in µW
+            power = (glob.glob(f"{self.gpu}/hwmon/hwmon*/power1_average")
+                     or glob.glob(f"{self.gpu}/hwmon/hwmon*/power1_input"))
+        self.gpu_power_path = power[0] if power else None
+        self.gpu_busy = 0.0
+        psutil.cpu_percent(percpu=True)  # prime the counter
+
+    def sample_gpu_busy(self):
+        """gpu_busy_percent is instantaneous and jumpy: smooth it."""
+        try:
+            v = float(read(f"{self.gpu}/gpu_busy_percent"))
+            self.gpu_busy = 0.7 * self.gpu_busy + 0.3 * v
+        except (OSError, ValueError, TypeError):
+            pass
+
+    def snapshot(self):
+        def temp(path):
+            try:
+                return int(read(path)) / 1000
+            except (OSError, ValueError, TypeError):
+                return None
+
+        def watts(path):
+            try:
+                return int(read(path)) / 1_000_000
+            except (OSError, ValueError, TypeError):
+                return None
+
+        per_cpu = psutil.cpu_percent(percpu=True)
+        vm = psutil.virtual_memory()
+        try:
+            vram_used = int(read(f"{self.gpu}/mem_info_vram_used"))
+            vram_total = int(read(f"{self.gpu}/mem_info_vram_total"))
+        except (OSError, ValueError, TypeError):
+            vram_used, vram_total = 0, 1
+        return {
+            "cpu": sum(per_cpu) / len(per_cpu),
+            "cpu_max": max(per_cpu),          # busiest logical core
+            "cpu_t": temp(self.cpu_temp_path),
+            "gpu": self.gpu_busy,
+            "gpu_t": temp(self.gpu_temp_path),
+            "gpu_w": watts(self.gpu_power_path),
+            "ram": (vm.total - vm.available, vm.total),
+            "vram": (vram_used, vram_total),
+        }
+
+
+# ---------------------------------------------------------------- drawing
+
+class Fonts:
+    def __init__(self):
+        f = lambda path, px: ImageFont.truetype(path, px * SS)
+        self.label = f(FONT_BOLD, 22)
+        self.temp = f(FONT_BOLD, 66)
+        self.small_label = f(FONT_BOLD, 17)
+        self.small = f(FONT_MED, 23)
+
+
+def temp_color(t):
+    if t is None:
+        return DIM
+    return HOT if t >= 85 else WARN if t >= 72 else TEXT
+
+
+def arc(d, r, w, start, end, color):
+    """Arc whose stroke is centred on radius r, with rounded ends."""
+    c = SIZE * SS / 2
+    ro = r + w / 2
+    d.arc((c - ro, c - ro, c + ro, c + ro), start, end, fill=color, width=int(w))
+    for a in (start, end):
+        x = c + r * math.cos(math.radians(a))
+        y = c + r * math.sin(math.radians(a))
+        d.ellipse((x - w / 2, y - w / 2, x + w / 2, y + w / 2), fill=color)
+
+
+SPAN = 130  # degrees per side; the gaps sit at the top and bottom
+
+
+def side_gauge(d, r, w, frac, color, left):
+    frac = max(0.0, min(1.0, frac))
+    # PIL angles: 0 = 3 o'clock, clockwise. Both sides fill bottom -> top.
+    if left:
+        a0, a1 = 90 + (180 - SPAN) / 2, 270 - (180 - SPAN) / 2
+        arc(d, r, w, a0, a1, TRACK)
+        if frac > 0.005:
+            arc(d, r, w, a0, a0 + SPAN * frac, color)
+    else:
+        a0, a1 = -90 + (180 - SPAN) / 2, 90 - (180 - SPAN) / 2
+        arc(d, r, w, a0, a1, TRACK)
+        if frac > 0.005:
+            arc(d, r, w, a1 - SPAN * frac, a1, color)
+
+
+def text(d, xy, s, font, color):
+    d.text((xy[0] * SS, xy[1] * SS), s, font=font, fill=color, anchor="mm")
+
+
+def fit_font(strings, path, px, max_w):
+    """Largest font (up to px) at which every string fits within max_w."""
+    while px > 18:
+        font = ImageFont.truetype(path, px * SS)
+        if all(font.getlength(t) <= max_w * SS for t in strings):
+            return font
+        px -= 1
+    return ImageFont.truetype(path, px * SS)
+
+
+def gb(n):
+    return n / 1024 ** 3
+
+
+def render(s, fonts):
+    img = Image.new("RGB", (SIZE * SS, SIZE * SS), BG)
+    d = ImageDraw.Draw(img)
+
+    # outer ring: usage, inner ring: memory
+    side_gauge(d, 212 * SS, 18 * SS, s["cpu"] / 100, CPU, left=True)
+    side_gauge(d, 212 * SS, 18 * SS, s["gpu"] / 100, GPU, left=False)
+    side_gauge(d, 186 * SS, 9 * SS, s["ram"][0] / s["ram"][1], CPU, left=True)
+    side_gauge(d, 186 * SS, 9 * SS, s["vram"][0] / s["vram"][1], GPU, left=False)
+
+    d.line((240 * SS, 112 * SS, 240 * SS, 368 * SS), fill=DIVIDER, width=2 * SS)
+
+    cpu_line = f"{s['cpu_max']:.0f}%/{s['cpu']:.0f}%"      # busiest core / total
+    gpu_line = f"{s['gpu']:.0f}%" + ("" if s["gpu_w"] is None else f" {s['gpu_w']:.0f}W")
+    usage_font = fit_font((cpu_line, gpu_line), FONT_MED, 32, 148)  # same size both sides
+
+    for x, name, color, line, t, mem_name, mem in (
+        (160, "CPU", CPU, cpu_line, s["cpu_t"], "RAM", s["ram"]),
+        (320, "GPU", GPU, gpu_line, s["gpu_t"], "VRAM", s["vram"]),
+    ):
+        text(d, (x, 128), name, fonts.label, color)
+        text(d, (x, 190), "--" if t is None else f"{t:.0f}°", fonts.temp, temp_color(t))
+        text(d, (x, 252), line, usage_font, color)
+        text(d, (x, 312), mem_name, fonts.small_label, DIM)
+        text(d, (x, 342), f"{gb(mem[0]):.1f}/{gb(mem[1]):.0f}G", fonts.small, TEXT)
+
+    return img.resize((SIZE, SIZE), Image.LANCZOS)
+
+
+# ---------------------------------------------------------------- OpenLinkHub
+
+def post_json(path, payload):
+    req = urllib.request.Request(
+        API + path, data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=5) as r:
+        return json.loads(r.read() or b"{}")
+
+
+def upload(jpeg_bytes):
+    boundary = uuid.uuid4().hex
+    body = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="animationFile"; filename="{IMAGE_NAME}.jpg"\r\n'
+        "Content-Type: image/jpeg\r\n\r\n"
+    ).encode() + jpeg_bytes + f"\r\n--{boundary}--\r\n".encode()
+    req = urllib.request.Request(
+        API + "/api/lcd/upload", data=body, method="POST",
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    with urllib.request.urlopen(req, timeout=5) as r:
+        return json.loads(r.read() or b"{}")
+
+
+def get_json(path):
+    with urllib.request.urlopen(API + path, timeout=5) as r:
+        return json.loads(r.read())
+
+
+def find_lcd_serial():
+    """Serial of the first Nautilus LCD cap OpenLinkHub knows about."""
+    for serial, dev in get_json("/api/devices/").get("devices", {}).items():
+        if "NAUTILUS LCD" in str(dev.get("Product", "")).upper():
+            return serial
+    return None
+
+
+def lcd_mode(serial):
+    return get_json(f"/api/devices/{serial}")["device"]["DeviceProfile"]["LCDMode"]
+
+
+def push(img, serial, first):
+    buf = io.BytesIO()
+    img.save(buf, "JPEG", quality=92)
+    upload(buf.getvalue())
+    # Switch to Image mode only when not already in it: OpenLinkHub 0.9.6
+    # panics ("close of closed channel") on an Image -> Image mode change.
+    if first and lcd_mode(serial) != MODE_IMAGE:
+        post_json("/api/lcd", {"deviceId": serial, "channelId": 0, "mode": MODE_IMAGE})
+    # make the device pick up the freshly uploaded frame
+    post_json("/api/lcd/image", {"deviceId": serial, "channelId": 0, "image": IMAGE_NAME})
+
+
+# ---------------------------------------------------------------- main
+
+def main():
+    global API
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--interval", type=float, default=1.0, help="seconds between LCD updates")
+    ap.add_argument("--preview", metavar="FILE", help="render one frame to FILE and exit")
+    ap.add_argument("--serial", help="LCD serial in OpenLinkHub (default: auto-detect)")
+    ap.add_argument("--api", default=API, help=f"OpenLinkHub URL (default: {API})")
+    args = ap.parse_args()
+
+    API = args.api.rstrip("/")
+
+    sensors, fonts = Sensors(), Fonts()
+
+    if args.preview:
+        for _ in range(8):
+            sensors.sample_gpu_busy()
+            time.sleep(0.125)
+        render(sensors.snapshot(), fonts).save(args.preview)
+        return
+
+    serial, first = args.serial, True
+    while True:
+        deadline = time.monotonic() + args.interval
+        while time.monotonic() < deadline:
+            sensors.sample_gpu_busy()
+            time.sleep(0.2)
+        try:
+            if not serial:
+                serial = find_lcd_serial()
+                if not serial:  # OpenLinkHub up but the LCD not detected (yet)
+                    print("lcd-dashboard: no Nautilus LCD in OpenLinkHub, retrying",
+                          file=sys.stderr, flush=True)
+                    time.sleep(5)
+                    continue
+            push(render(sensors.snapshot(), fonts), serial, first)
+            first = False
+        except OSError as e:  # OpenLinkHub down or restarting: keep trying
+            print(f"lcd-dashboard: {e}", file=sys.stderr, flush=True)
+            first = True
+            time.sleep(3)
+
+
+if __name__ == "__main__":
+    main()
