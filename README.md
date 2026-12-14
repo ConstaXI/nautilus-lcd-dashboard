@@ -9,12 +9,16 @@ The round screen is split in two halves:
 
 | Left (cyan) | Right (orange) |
 |---|---|
+| CPU package power (W)¹ | GPU power draw (W) |
 | CPU temperature | GPU temperature |
-| busiest core % / total CPU % | GPU usage % and power draw (W) |
+| busiest core % / total CPU % | GPU usage % |
 | RAM used / total | VRAM used / total |
 | outer arc: CPU usage, inner arc: RAM | outer arc: GPU usage, inner arc: VRAM |
 
 Temperatures turn yellow at 72 °C and red at 85 °C. The screen refreshes once per second.
+
+¹ Needs read access to the RAPL energy counter, see [CPU power](#optional-cpu-power).
+Without it the header shows just `CPU`.
 
 ## Why
 
@@ -31,7 +35,8 @@ script renders its own 480×480 frame with Pillow and pushes it to OpenLinkHub's
 - fontconfig and a monospace font. [JetBrains Mono](https://www.jetbrains.com/lp/mono/)
   is used when installed, otherwise the system monospace font
 - Sensors:
-  - CPU: AMD (`k10temp` or `zenpower`) or Intel (`coretemp`)
+  - CPU: AMD (`k10temp` or `zenpower`) or Intel (`coretemp`); power from RAPL
+    (`intel-rapl:0`, present on both AMD and Intel)
   - GPU: AMD (`amdgpu`). The discrete card is picked automatically (the one with the
     most VRAM). NVIDIA GPUs are not supported yet: their fields show `--`/0
 
@@ -62,6 +67,24 @@ OpenLinkHub's preset screens, stop the service and pick a mode in the WebUI:
 ```sh
 systemctl --user stop lcd-dashboard      # or `disable --now` to remove it from login
 ```
+
+## Optional: CPU power
+
+CPU power comes from the RAPL package energy counter,
+`/sys/class/powercap/intel-rapl:0/energy_uj`. Since the PLATYPUS power side-channel
+(CVE-2020-8694, CVE-2020-12912) the kernel makes it readable by root only. Reading it
+lets a process estimate the energy other code spends, which in theory can leak secrets
+such as cryptographic keys. The rule below grants read access to **your own user's
+group only**, instead of to everyone. Weigh that before enabling it.
+
+```sh
+echo "ACTION==\"add\", SUBSYSTEM==\"powercap\", KERNEL==\"intel-rapl:0\", RUN+=\"/usr/bin/chgrp $(id -gn) /sys%p/energy_uj\", RUN+=\"/usr/bin/chmod 0440 /sys%p/energy_uj\"" \
+  | sudo tee /etc/udev/rules.d/70-rapl-energy.rules
+sudo udevadm trigger --action=add --subsystem-match=powercap
+```
+
+The running dashboard picks the value up on its own; no restart needed. To undo, delete
+the rule and reboot.
 
 ## Usage
 

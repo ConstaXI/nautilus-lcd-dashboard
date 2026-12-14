@@ -99,8 +99,17 @@ class Sensors:
             power = (glob.glob(f"{self.gpu}/hwmon/hwmon*/power1_average")
                      or glob.glob(f"{self.gpu}/hwmon/hwmon*/power1_input"))
         self.gpu_power_path = power[0] if power else None
+        # CPU package energy counter (RAPL). Root-only by default: see README.
+        self.rapl = "/sys/class/powercap/intel-rapl:0"
+        self.rapl_last = self.read_rapl()
         self.gpu_busy = 0.0
         psutil.cpu_percent(percpu=True)  # prime the counter
+
+    def read_rapl(self):
+        try:
+            return int(read(f"{self.rapl}/energy_uj")), time.monotonic()
+        except (OSError, ValueError):
+            return None
 
     def sample_gpu_busy(self):
         """gpu_busy_percent is instantaneous and jumpy: smooth it."""
@@ -123,6 +132,19 @@ class Sensors:
             except (OSError, ValueError, TypeError):
                 return None
 
+        def cpu_watts():
+            """Average CPU package power since the previous snapshot."""
+            now = self.read_rapl()
+            if now is None:
+                return None
+            (e, t), (last, self.rapl_last) = now, (self.rapl_last, now)
+            if last is None or t <= last[1]:
+                return None
+            de = e - last[0]
+            if de < 0:  # counter wrapped around
+                de += int(read(f"{self.rapl}/max_energy_range_uj"))
+            return de / 1_000_000 / (t - last[1])
+
         per_cpu = psutil.cpu_percent(percpu=True)
         vm = psutil.virtual_memory()
         try:
@@ -134,6 +156,7 @@ class Sensors:
             "cpu": sum(per_cpu) / len(per_cpu),
             "cpu_max": max(per_cpu),          # busiest logical core
             "cpu_t": temp(self.cpu_temp_path),
+            "cpu_w": cpu_watts(),
             "gpu": self.gpu_busy,
             "gpu_t": temp(self.gpu_temp_path),
             "gpu_w": watts(self.gpu_power_path),
@@ -219,14 +242,15 @@ def render(s, fonts):
     d.line((240 * SS, 112 * SS, 240 * SS, 368 * SS), fill=DIVIDER, width=2 * SS)
 
     cpu_line = f"{s['cpu_max']:.0f}%/{s['cpu']:.0f}%"      # busiest core / total
-    gpu_line = f"{s['gpu']:.0f}%" + ("" if s["gpu_w"] is None else f" {s['gpu_w']:.0f}W")
+    gpu_line = f"{s['gpu']:.0f}%"
     usage_font = fit_font((cpu_line, gpu_line), FONT_MED, 32, 148)  # same size both sides
 
-    for x, name, color, line, t, mem_name, mem in (
-        (160, "CPU", CPU, cpu_line, s["cpu_t"], "RAM", s["ram"]),
-        (320, "GPU", GPU, gpu_line, s["gpu_t"], "VRAM", s["vram"]),
+    for x, name, color, line, t, watts, mem_name, mem in (
+        (160, "CPU", CPU, cpu_line, s["cpu_t"], s.get("cpu_w"), "RAM", s["ram"]),
+        (320, "GPU", GPU, gpu_line, s["gpu_t"], s.get("gpu_w"), "VRAM", s["vram"]),
     ):
-        text(d, (x, 128), name, fonts.label, color)
+        header = name if watts is None else f"{name} {watts:.0f}W"
+        text(d, (x, 128), header, fonts.label, color)
         text(d, (x, 190), "--" if t is None else f"{t:.0f}°", fonts.temp, temp_color(t))
         text(d, (x, 252), line, usage_font, color)
         text(d, (x, 312), mem_name, fonts.small_label, DIM)
